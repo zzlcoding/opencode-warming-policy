@@ -1,31 +1,112 @@
+English | [简体中文](README.zh-CN.md)
+
 # warming-policy
 
-自定义 OpenCode warming 策略插件。
+A custom warming strategy plugin for [OpenCode](https://opencode.ai) v2: it keeps prompt caches warm for long-idle sessions and uses idle cycles to generate pre-compaction summaries when context is large, reducing the cost of returning to a cold-cache session.
 
-## 行为
+The plugin is not tied to any specific provider or model. It can be used with any model that supports prompt caching and the OpenCode v2 plugin API; use the `models` option to specify the `provider/model` entries to manage.
 
-- 按 `interval` 定时向最近活跃的目标模型会话发送 keep-alive warming；正常模型请求会重置计时。
-- 失败后间隔 `interval * retryRatio` 重试；连续失败达到 `maxFailures` 后停止当前空闲阶段的 warming。
-- 通过 warming 前后 `session.tokens` 差值计算 `cache.read / (input + cache.read + cache.write)`；连续未命中达到 `maxMisses` 后停止当前空闲阶段的 warming。
-- 上下文 token 达到 `precompactThresholdTokens` 且没有有效预压缩摘要时，从第 `precompactStartCycle` 个周期（默认第 2 个周期）开始，先用 `session.generate` 生成结构化摘要并持久化，本轮不发普通 warming，下一周期恢复正常 warming；第 1 个周期只发普通 warming。
-- 手动或自动正式压缩真正开始时停止当前空闲阶段的 warming；正式压缩可通过 `compaction` hook 复用有效的预压缩摘要，跳过模型调用。
-- 超过 `duration` 后恢复对话时，如果存在有效预压缩摘要，会在 prompt hook 中请求正式压缩，先压缩再处理用户消息。
-- 预压缩摘要、`lastNormalAt` 和 `windowEndsAt` 通过 `ctx.storage` 持久化；warming 定时器不跨重启恢复，下次正常请求重新开始计时。
-- 运行时拦截内置 warming 的 keep-alive generate 请求和内置 background compaction 摘要请求，即使配置误开内置功能也不会重复发送；区分正式压缩与后台预计算时优先比对 hook 消息最后一条 ID 与 `session.context` 当前上下文末尾 ID，不单纯依赖事件时序。
-- 只处理顶层会话和 `models` 匹配的模型；子会话、归档会话、删除会话不处理。
+## Why this plugin exists
 
-## 配置
+OpenCode's built-in warming solves the basic problem of cache expiry during idle time, but long-running, large-context sessions still have some gaps:
 
-在 `~/.config/opencode/opencode.jsonc` 的 `plugins` 数组中配置：
+1. **Retry delay after failure is too long**
+   - Built-in warming waits a full `interval` before retrying a failed request.
+   - If the first warming fails, the next request may be two `interval`s later, by which time the cache has likely expired.
+   - This plugin retries after `interval * retryRatio` (half an interval by default) and stops warming for the current idle period after consecutive failures reach the threshold.
+
+2. **Cache-miss detection does not fit every cache accounting scheme**
+   - Built-in warming uses `cache.read < cache.write` to detect a miss.
+   - Some automatic prefix-caching providers only report `cache.read` and leave `cache.write` near zero, so this check is unreliable.
+   - This plugin computes the hit ratio from session token deltas before and after a warming request: `cache.read / (input + cache.read + cache.write)`. It stops after consecutive misses reach the threshold and skips miss detection when the provider does not report usage.
+
+3. **Built-in warming does not prepare a pre-compaction summary**
+   - For a large-context session, sending a tiny keep-alive request preserves the cache but does not prepare for the next formal compaction.
+   - Starting at a configured cycle (cycle 2 by default) and when context reaches a configured threshold (100k tokens by default), this plugin uses one real `session.generate` request to create a structured pre-compaction summary and persist it. No regular warming is sent in that cycle; regular warming resumes in the next cycle.
+   - The summary request itself also reuses and refreshes the session's prompt cache.
+
+4. **Returning after a long idle period pays for the full cold context again**
+   - After the warming window (`duration`, e.g. 2 hours), regular warming stops and the cache is usually gone.
+   - If a valid pre-compaction summary exists, the plugin requests a formal compaction before handling the next user message. The `compaction` hook injects the stored summary and skips the summary model call, after which the user message is processed.
+   - Returning therefore only pays for the smaller compacted context instead of writing the entire old context into a cold cache.
+
+5. **Explicit stop conditions avoid wasting tokens**
+   - Manual or automatic formal compaction stops warming for the current idle period; the next normal message starts a new cycle.
+   - Consecutive failures, consecutive cache misses, and window expiry all stop warming for the current idle period.
+   - Pre-compaction summaries and timing metadata are persisted through `ctx.storage`, so they remain available after a restart.
+
+6. **Protection against duplicate built-in requests**
+   - Even if built-in warming or built-in `compaction.background` is accidentally enabled again in config, the plugin intercepts duplicate built-in requests at runtime to avoid double charges.
+   - The plugin prefers a deterministic message-ID comparison against the active context tail to distinguish formal compaction from background precompute, instead of relying only on event timing.
+
+## Purpose
+
+Suitable for:
+
+- Long-running OpenCode v2 sessions with large contexts (hundreds of thousands of tokens)
+- Providers that bill for prompt caches (automatic prefix caching or explicit caching)
+- Sessions that are frequently idle (waiting for subagents, thinking, stepping away)
+- Keeping caches warm while preparing a compaction summary ahead of time to reduce return cost
+- Fine-grained control over warming interval, duration, retries, cache-miss handling, and pre-compaction thresholds
+
+Not suitable for:
+
+- OpenCode v1 (different plugin API)
+- Short sessions or low token-cost workloads
+- Providers that do not cache prompts or do not report cache usage (warming only adds cost with no measurable benefit)
+- Users unwilling to pay for any extra model requests (warming and pre-compaction are real billed requests)
+
+## Differences from built-in warming
+
+| Capability | Built-in warming | warming-policy |
+| --- | --- | --- |
+| Periodic keep-alive | Yes | Yes |
+| Reset timer on normal messages | Yes | Yes |
+| Short retry after failure | Waits a full interval | Retries after `interval * retryRatio`; stops after consecutive failures |
+| Cache hit detection | `read < write` | `cache.read / totalPrompt` ratio; stops after consecutive misses |
+| Pre-compaction after token threshold | No | Generates and persists a summary starting at a configured cycle |
+| Formal compaction before returning after long idle | No | Reuses the pre-compaction summary before handling messages |
+| Stop current warming on manual compaction | Depends on built-in compaction implementation | Stops current idle-period warming when formal compaction starts |
+| Runtime interception of duplicate built-in requests | No | Intercepts built-in warming / background compaction |
+| Granular configuration | Limited | interval/duration/retry/miss/precompact and more |
+
+## Behavior overview
+
+- Sends keep-alive warming at `interval` to recently active top-level sessions whose model matches `models`; normal model requests reset the timer.
+- Retries failed warming after `interval * retryRatio`; stops warming for the current idle period after `maxFailures` consecutive failures.
+- Computes `cache.read / (input + cache.read + cache.write)` from session token deltas; stops warming for the current idle period after `maxMisses` consecutive cache misses.
+- When context tokens reach `precompactThresholdTokens` and there is no valid pre-compaction summary, starting at cycle `precompactStartCycle` (default 2), generates a structured summary with `session.generate` and persists it, skips regular warming in that cycle, and resumes warming in the next cycle. Cycle 1 only sends regular warming. Failure retries do not advance the cycle count.
+- Stops warming for the current idle period when manual or automatic formal compaction actually starts. Formal compaction can reuse the valid pre-compaction summary through the `compaction` hook and skip the summary model call.
+- After `duration`, when a conversation resumes and a valid pre-compaction summary exists, requests formal compaction in the `prompt` hook before handling the user message.
+- Persists the summary, `lastNormalAt`, and `windowEndsAt` through `ctx.storage`; timers do not resume after a restart and start again on the next normal request.
+- Intercepts built-in warming keep-alive generate requests and built-in background compaction summary requests for matching models, so accidentally re-enabled built-in features do not send duplicate requests.
+- Only handles top-level sessions matching `models`; subagent sessions, archived sessions, and deleted sessions are ignored.
+
+## Compatibility
+
+- Targets the OpenCode v2 plugin API
+- Tested with OpenCode `v2.7.0`
+- The test script requires Node.js with TypeScript stripping support (Node 24 with `--experimental-strip-types`)
+- The plugin relies on some OpenCode plugin hook/event/compaction behavior; after major OpenCode upgrades, review logs and run tests again
+
+## Installation
+
+Clone the repository into your OpenCode plugin directory, for example:
+
+```bash
+git clone <your-repo-url> ~/.config/opencode/warming-policy
+```
+
+Register the plugin in `~/.config/opencode/opencode.jsonc`:
 
 ```jsonc
 {
   "plugins": [
     {
-      "package": "/home/lizz/.config/opencode/warming-policy",
+      "package": "/path/to/opencode/warming-policy",
       "options": {
         "enabled": true,
-        "models": ["opencode-go/deepseek-v4.1-flash"],
+        "models": ["your-provider/your-model"],
         "interval": "20 minutes",
         "duration": "2 hours",
         "prompt": "Do not perform any work. Use no tools. Reply with exactly: OK",
@@ -43,14 +124,16 @@
         "blockBuiltinWarming": true,
         "blockBuiltinBackgroundCompaction": true,
         "builtinWarmingPrompts": [],
-        "logFile": "/home/lizz/.local/share/opencode/warming-policy.log"
+        "logFile": "/path/to/warming-policy.log"
       }
     }
   ]
 }
 ```
 
-建议同时关闭内置功能：
+Replace `package`, `models`, and `logFile` with actual values. `models` accepts `provider/model` patterns and `*` wildcards; if no models are configured, the plugin does not manage any session.
+
+It is recommended to disable built-in warming and built-in background compaction as well:
 
 ```jsonc
 {
@@ -59,9 +142,9 @@
     "background": false
   },
   "providers": {
-    "opencode-go": {
+    "your-provider": {
       "models": {
-        "deepseek-v4.1-flash": {
+        "your-model": {
           "settings": { "cache": { "warming": false } }
         }
       }
@@ -70,68 +153,74 @@
 }
 ```
 
-## 参数说明
+## Configuration
 
-| 参数 | 默认值 | 说明 |
+| Option | Default | Description |
 | --- | --- | --- |
-| `enabled` | `true` | 插件总开关 |
-| `models` | `["opencode-go/deepseek-v4.1-flash"]` | `provider/model` 匹配模式列表，支持 `*` |
-| `interval` | `"20 minutes"` | warming 间隔，支持 `ms/s/m/h/d` 单位及完整单词 |
-| `duration` | `"2 hours"` | warming 窗口，必须大于 `interval` |
-| `prompt` | 内置 keep-alive 提示词 | 普通 warming 的 transient prompt |
-| `retryRatio` | `0.5` | 失败重试延迟 = `interval * retryRatio` |
-| `maxFailures` | `2` | 连续失败阈值 |
-| `cacheHitRatio` | `0.5` | 判定缓存命中的最低比例 |
-| `maxMisses` | `2` | 连续未命中阈值 |
-| `precompactEnabled` | `true` | 是否启用预压缩 |
-| `precompactStartCycle` | `2` | 从第几个周期开始允许预压缩；默认第 2 个周期，第 1 个周期只发普通 warming；失败重试不增加周期计数 |
-| `precompactThresholdTokens` | `100000` | 触发预压缩的当前上下文 token 阈值 |
-| `precompactMaxOutputTokens` | `0` | 预压缩摘要最大输出 token；`0` 表示沿用 OpenCode 自动计算的输出上限，正数才覆盖 |
-| `precompactPrompt` | 内置摘要模板 | 可覆盖预压缩提示词 |
-| `reuseSummaryOnManualCompact` | `true` | 手动压缩时复用有效预压缩摘要 |
-| `compactOnReturnAfterDuration` | `true` | 超过 `duration` 后恢复对话时先正式压缩 |
-| `persistSummary` | `true` | 预压缩摘要和时间元数据持久化 |
-| `blockBuiltinWarming` | `true` | 运行时拦截内置 warming 请求 |
-| `blockBuiltinBackgroundCompaction` | `true` | 运行时拦截内置 background compaction 请求 |
-| `builtinWarmingPrompts` | `[]` | 额外需要拦截的 keep-alive 提示词 |
-| `logFile` | 无 | 插件日志文件路径 |
+| `enabled` | `true` | Master switch |
+| `models` | `[]` | `provider/model` patterns to manage, `*` supported; must be configured or no models are handled |
+| `interval` | `"20 minutes"` | Warming interval; supports `ms/s/m/h/d` units and full words |
+| `duration` | `"2 hours"` | Warming window; must be greater than `interval` |
+| `prompt` | Built-in keep-alive prompt | Transient prompt for regular warming |
+| `retryRatio` | `0.5` | Retry delay = `interval * retryRatio` |
+| `maxFailures` | `2` | Consecutive failure threshold |
+| `cacheHitRatio` | `0.5` | Minimum cache-read ratio considered a hit |
+| `maxMisses` | `2` | Consecutive miss threshold |
+| `precompactEnabled` | `true` | Enable pre-compaction |
+| `precompactStartCycle` | `2` | Cycle from which pre-compaction is allowed; cycle 1 only sends regular warming; retries do not advance the cycle count |
+| `precompactThresholdTokens` | `100000` | Current-context token threshold for pre-compaction |
+| `precompactMaxOutputTokens` | `0` | Max output tokens for the pre-compaction summary; `0` uses OpenCode's calculated output limit, a positive value overrides it |
+| `precompactPrompt` | Built-in summary template | Override the pre-compaction prompt |
+| `reuseSummaryOnManualCompact` | `true` | Reuse a valid pre-compaction summary on manual compaction |
+| `compactOnReturnAfterDuration` | `true` | Request formal compaction before resuming after `duration` |
+| `persistSummary` | `true` | Persist pre-compaction summary and timing metadata |
+| `blockBuiltinWarming` | `true` | Runtime interception of built-in warming for target models |
+| `blockBuiltinBackgroundCompaction` | `true` | Runtime interception of built-in background compaction for target models |
+| `builtinWarmingPrompts` | `[]` | Additional keep-alive prompts to intercept |
+| `logFile` | none | Plugin log file path |
 
-## 日志
+## Logging
 
-日志写入 `logFile`，包含 warming 发送/成功/失败、缓存命中率、预压缩、正式压缩注入、停止原因以及被拦截的内置请求。
+Logs are written to `logFile` and include warming send/success/failure events, cache hit ratios, pre-compaction events, formal compaction summary injection, stop reasons, and intercepted built-in requests.
 
-## 测试
+## Testing
 
-测试文件位于：
+The test file is located at:
 
 ```text
 tests/warming-policy.test.mjs
 ```
 
-使用 Node.js（需要支持 TypeScript 剥离，当前环境 Node 24 可用）从插件目录运行：
+Run it from the plugin directory with Node.js (requires TypeScript stripping support; Node 24 is used here):
 
 ```bash
 cd ~/.config/opencode/warming-policy
 node --experimental-strip-types tests/warming-policy.test.mjs
 ```
 
-也可以通过绝对路径运行：
+Or run it by absolute path:
 
 ```bash
 node --experimental-strip-types ~/.config/opencode/warming-policy/tests/warming-policy.test.mjs
 ```
 
-测试使用 mock 的 OpenCode plugin context，不会调用真实模型或修改真实会话，覆盖：
+The tests use a mock OpenCode plugin context and do not call real models or modify real sessions. They cover:
 
-- 正常 warming 与正常活动重置
-- 失败后按 `interval * retryRatio` 重试、连续失败停止
-- 缓存命中率判断、连续未命中停止
-- 第 1 周期普通 warming、第 2 周期预压缩、后续周期恢复 warming
-- 预压缩失败重试不推进周期计数
-- `precompactMaxOutputTokens = 0` 不覆盖 host 输出上限
-- 预压缩摘要持久化
-- 手动压缩复用预压缩摘要并停止当前 warming
-- 超过 `duration` 后恢复对话触发正式压缩
-- 内置 warming / background compaction 拦截与确定性判断
+- Regular warming and reset on normal activity
+- Retry after `interval * retryRatio` and stopping after consecutive failures
+- Cache hit ratio detection and stopping after consecutive misses
+- Cycle 1 regular warming, cycle 2 pre-compaction, and regular warming on later cycles
+- Failed pre-compaction retries do not advance the cycle count
+- `precompactMaxOutputTokens = 0` leaves the host output limit untouched
+- Persistence of the pre-compaction summary
+- Manual compaction reuses the summary and stops current warming
+- Resuming after `duration` triggers formal compaction
+- Interception and deterministic classification of built-in warming / background compaction
 
-测试日志会写到系统临时目录下的 `warming-policy-test.log`，每次运行前会删除旧日志。
+The test log is written to `warming-policy-test.log` in the system temp directory and is removed before each run.
+
+## License
+
+This project is licensed under the **MIT + NO CLAUDE License (MITNC-1.0)**. See [LICENSE](LICENSE) for the full text.
+
+MITNC-1.0 is a source-available license, not an OSI-approved open source license. It provides MIT-style permissions while excluding Anthropic, PBC, its affiliates, related personnel, and automated systems such as Claude.

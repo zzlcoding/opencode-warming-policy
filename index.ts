@@ -7,7 +7,7 @@ const MAX_TIMER_MS = 2_000_000_000
 const DEFAULT_KEEPALIVE_PROMPT = "Do not perform any work. Use no tools. Reply with exactly: OK"
 const BUILTIN_KEEPALIVE_PROMPT =
   "This is a keep-alive request. Do not perform any work or use tools. Reply with exactly: OK"
-const DEFAULT_TARGET_MODELS = ["opencode-go/deepseek-v4.1-flash"]
+const DEFAULT_TARGET_MODELS: string[] = []
 
 const DEFAULT_PRECOMPACT_PROMPT = [
   "You MUST summarize the conversation above into a structured summary that will be given to another agent to resume the work.",
@@ -221,7 +221,7 @@ function parseOptions(raw: any, log: (message: string, data?: Record<string, unk
     : []
   return {
     enabled: input.enabled !== false,
-    models: models.length > 0 ? models : DEFAULT_TARGET_MODELS,
+    models,
     intervalMs,
     durationMs,
     prompt:
@@ -860,6 +860,8 @@ async function handleGenerateHook(ctx: any, coord: Coordinator, event: any) {
   if (!coord.opts.enabled) return
   const sessionID = event?.sessionID
   if (!sessionID) return
+  const key = modelKeyOf(event?.model)
+  if (!matchesModel(coord.opts, key)) return
   const state = getState(coord, sessionID)
   state.ctx = ctx
   const text = lastUserText(event?.messages)
@@ -1086,6 +1088,9 @@ export default Plugin.define({
     }
     coord.refs++
     const abort = new AbortController()
+    if (parsed.enabled && parsed.models.length === 0) {
+      log("no target models configured; plugin will not warm any session", { models: parsed.models })
+    }
     log("plugin setup", {
       refs: coord.refs,
       enabled: parsed.enabled,
