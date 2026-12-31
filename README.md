@@ -74,13 +74,14 @@ Not suitable for:
 
 - Sends keep-alive warming at `interval` to recently active top-level sessions whose model matches `models`; normal model requests reset the timer.
 - Retries failed warming after `interval * retryRatio`; stops warming for the current idle period after `maxFailures` consecutive failures.
+- Aborts warming and pre-compaction requests after `requestTimeout` via the `AbortSignal` supported by `session.generate`, so network recovery does not resume the old request or retry chain. Normal activity, compaction, archive, deletion, and plugin unload also abort in-flight requests without counting them as failures; the next warming is scheduled from request completion time instead of catching up immediately.
 - Computes `cache.read / (input + cache.read + cache.write)` from session token deltas; stops warming for the current idle period after `maxMisses` consecutive cache misses.
 - When context tokens reach `precompactThresholdTokens` and there is no valid pre-compaction summary, starting at cycle `precompactStartCycle` (default 2), generates a structured summary with `session.generate` and persists it, skips regular warming in that cycle, and resumes warming in the next cycle. Cycle 1 only sends regular warming. Failure retries do not advance the cycle count.
 - Stops warming for the current idle period when manual or automatic formal compaction actually starts. Formal compaction can reuse the valid pre-compaction summary through the `compaction` hook and skip the summary model call.
 - After `duration`, when a conversation resumes and a valid pre-compaction summary exists, requests formal compaction in the `prompt` hook before handling the user message.
 - Persists the summary, `lastNormalAt`, and `windowEndsAt` through `ctx.storage`; timers do not resume after a restart and start again on the next normal request.
 - Intercepts built-in warming keep-alive generate requests and built-in background compaction summary requests for matching models, so accidentally re-enabled built-in features do not send duplicate requests.
-- Only handles top-level sessions matching `models`; subagent sessions, archived sessions, and deleted sessions are ignored.
+- Only handles top-level sessions matching `models`. Child/subagent sessions are ignored before any state is created (no timer, persistence, or requests). When `session.archived` is received, current warming stops immediately; unarchiving does not auto-resume, and the next normal message starts a new cycle. Deleted sessions are cleaned up.
 
 ## Compatibility
 
@@ -109,6 +110,7 @@ Register the plugin in `~/.config/opencode/opencode.jsonc`:
         "models": ["your-provider/your-model"],
         "interval": "20 minutes",
         "duration": "2 hours",
+        "requestTimeout": "2 minutes",
         "prompt": "Do not perform any work. Use no tools. Reply with exactly: OK",
         "retryRatio": 0.5,
         "maxFailures": 2,
@@ -161,6 +163,7 @@ It is recommended to disable built-in warming and built-in background compaction
 | `models` | `[]` | `provider/model` patterns to manage, `*` supported; must be configured or no models are handled |
 | `interval` | `"20 minutes"` | Warming interval; supports `ms/s/m/h/d` units and full words |
 | `duration` | `"2 hours"` | Warming window; must be greater than `interval` |
+| `requestTimeout` | `"2 minutes"` | Timeout for warming and pre-compaction requests; on timeout the request is aborted and counted as a failure |
 | `prompt` | Built-in keep-alive prompt | Transient prompt for regular warming |
 | `retryRatio` | `0.5` | Retry delay = `interval * retryRatio` |
 | `maxFailures` | `2` | Consecutive failure threshold |
@@ -181,7 +184,7 @@ It is recommended to disable built-in warming and built-in background compaction
 
 ## Logging
 
-Logs are written to `logFile` and include warming send/success/failure events, cache hit ratios, pre-compaction events, formal compaction summary injection, stop reasons, and intercepted built-in requests.
+Logs are written to `logFile` and include warming send/success/failure events, cache hit ratios, pre-compaction events, formal compaction summary injection, stop reasons, and intercepted built-in requests. Timestamps use local time with a timezone offset (for example `2026-12-31T13:32:51.000+08:00`).
 
 ## Testing
 
@@ -213,9 +216,16 @@ The tests use a mock OpenCode plugin context and do not call real models or modi
 - Failed pre-compaction retries do not advance the cycle count
 - `precompactMaxOutputTokens = 0` leaves the host output limit untouched
 - Persistence of the pre-compaction summary
-- Manual compaction reuses the summary and stops current warming
+- Manual compaction reuses the summary even when the raw history tail is a running compaction message, and stops current warming
 - Resuming after `duration` triggers formal compaction
+- Request timeouts abort the signal passed to `session.generate` and stop after consecutive aborted attempts
+- Normal activity, compaction start, and archive abort in-flight requests without counting failures
+- Slow request completion reschedules from completion time instead of sending an immediate catch-up warming
+- A stale timer after an event-loop stall reschedules instead of sending immediately
+- Initial instructions baseline does not clear the summary; later updates do
 - Interception and deterministic classification of built-in warming / background compaction
+- Child sessions ignored without creating state, timers, or persisted records
+- Archived event stops current warming; next normal activity resumes
 
 The test log is written to `warming-policy-test.log` in the system temp directory and is removed before each run.
 

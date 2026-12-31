@@ -74,6 +74,7 @@ type Options = {
   models: string[]
   intervalMs: number
   durationMs: number
+  requestTimeoutMs: number
   prompt: string
   retryRatio: number
   maxFailures: number
@@ -93,9 +94,22 @@ type Options = {
   logFile?: string
 }
 
+type ActiveRequest = {
+  id: number
+  kind: "warming" | "summary"
+  controller: AbortController
+  timedOut: boolean
+  cancelled: boolean
+  cancelReason?: string
+  done: boolean
+  reject: (error: unknown) => void
+}
+
 type SessionState = {
   sessionID: string
   ctx?: any
+  activeRequest?: ActiveRequest
+  requestSeq: number
   lastNormalAt?: number
   windowEndsAt?: number
   nextDueAt?: number | null
@@ -135,13 +149,25 @@ type Coordinator = {
 
 const COORDINATOR_SYMBOL = Symbol.for("opencode.warming-policy.coordinator")
 
+function formatLocalTime(date: Date): string {
+  const pad = (value: number, length = 2) => String(value).padStart(length, "0")
+  const offsetMinutes = -date.getTimezoneOffset()
+  const sign = offsetMinutes >= 0 ? "+" : "-"
+  const absolute = Math.abs(offsetMinutes)
+  const offset = `${sign}${pad(Math.floor(absolute / 60))}:${pad(absolute % 60)}`
+  return (
+    `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}` +
+    `T${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}.${pad(date.getMilliseconds(), 3)}${offset}`
+  )
+}
+
 function createLogger(file?: string) {
   if (!file) return () => {}
   try {
     mkdirSync(dirname(file), { recursive: true })
   } catch {}
   return (message: string, data?: Record<string, unknown>) => {
-    const line = `${new Date().toISOString()} ${message}${data ? " " + JSON.stringify(data) : ""}\n`
+    const line = `${formatLocalTime(new Date())} ${message}${data ? " " + JSON.stringify(data) : ""}\n`
     try {
       appendFileSync(file, line)
     } catch {}
@@ -170,6 +196,7 @@ function parseDuration(value: unknown, fallbackMs: number): number {
 function parseOptions(raw: any, log: (message: string, data?: Record<string, unknown>) => void): Options {
   const input = raw && typeof raw === "object" ? raw : {}
   const intervalMs = parseDuration(input.interval, 20 * 60_000)
+  const requestTimeoutMs = parseDuration(input.requestTimeout, 2 * 60_000)
   let durationMs = parseDuration(input.duration, 2 * 60 * 60_000)
   if (durationMs <= intervalMs) {
     log("invalid duration <= interval, falling back to 2 hours", { intervalMs, durationMs })
@@ -224,6 +251,7 @@ function parseOptions(raw: any, log: (message: string, data?: Record<string, unk
     models,
     intervalMs,
     durationMs,
+    requestTimeoutMs,
     prompt:
       typeof input.prompt === "string" && input.prompt.trim() ? input.prompt : DEFAULT_KEEPALIVE_PROMPT,
     retryRatio,
@@ -275,6 +303,7 @@ function getState(coord: Coordinator, sessionID: string): SessionState {
   if (!state) {
     state = {
       sessionID,
+      requestSeq: 0,
       busy: false,
       deferred: false,
       deferredIsRetry: false,
@@ -301,7 +330,7 @@ function storageKey(sessionID: string) {
 }
 
 function isPluginActive(state: SessionState) {
-  return state.inFlightWarming || state.inFlightSummary
+  return !!state.activeRequest || state.inFlightWarming || state.inFlightSummary
 }
 
 function clearTimer(state: SessionState) {
@@ -309,6 +338,67 @@ function clearTimer(state: SessionState) {
     clearTimeout(state.timer)
     state.timer = null
   }
+}
+
+const CONVERSATION_MESSAGE_TYPES = new Set(["user", "assistant", "synthetic", "skill", "shell", "location-switched"])
+
+// 只保留会进入模型上下文的真实对话消息，忽略压缩记录（含 running）与会话簿记事件。
+function isConversationMessage(message: any): boolean {
+  if (!message || typeof message !== "object") return false
+  const kind = message.type ?? message.role
+  if (typeof kind !== "string") return false
+  return CONVERSATION_MESSAGE_TYPES.has(kind)
+}
+
+function conversationLastMessageID(messages: any): string | undefined {
+  if (!Array.isArray(messages)) return undefined
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i]
+    if (!isConversationMessage(message)) continue
+    const id = message?.id
+    if (typeof id === "string" && id) return id
+  }
+  return undefined
+}
+
+function clearActiveRequest(state: SessionState, request: ActiveRequest) {
+  if (state.activeRequest !== request) return
+  state.activeRequest = undefined
+  if (request.kind === "warming") {
+    state.inFlightWarming = false
+    if (state.ownKind === "warming") {
+      state.ownKind = undefined
+      state.ownPrompt = undefined
+    }
+  } else {
+    state.inFlightSummary = false
+    if (state.ownKind === "summary") {
+      state.ownKind = undefined
+      state.ownPrompt = undefined
+    }
+  }
+}
+
+function cancelActiveRequest(state: SessionState, reason: string, log?: Coordinator["log"]) {
+  const request = state.activeRequest
+  if (!request) return
+  if (!request.done) {
+    request.cancelled = true
+    request.cancelReason = reason
+    const error = new Error(`warming-policy: cancelled (${reason})`)
+    try {
+      request.controller.abort(error)
+    } catch {}
+    try {
+      request.reject(error)
+    } catch {}
+    log?.("cancelled in-flight request", {
+      sessionID: state.sessionID,
+      kind: request.kind,
+      reason,
+    })
+  }
+  clearActiveRequest(state, request)
 }
 
 function sleep(ms: number) {
@@ -405,11 +495,7 @@ async function getTokens(ctx: any, sessionID: string) {
 async function contextLastMessage(ctx: any, sessionID: string): Promise<string | undefined> {
   try {
     const messages = await ctx.session.context({ sessionID })
-    if (!Array.isArray(messages)) return undefined
-    for (let i = messages.length - 1; i >= 0; i--) {
-      const id = messages[i]?.id
-      if (typeof id === "string" && id) return id
-    }
+    return conversationLastMessageID(messages)
   } catch {}
   return undefined
 }
@@ -494,6 +580,7 @@ async function validateSummary(
   state: SessionState,
   modelKey: string,
   agent?: string,
+  currentLastOverride?: string,
 ): Promise<boolean> {
   const summary = state.pendingSummary
   if (!summary) return false
@@ -505,7 +592,7 @@ async function validateSummary(
     await clearSummary(ctx, coord, state, "agent-mismatch")
     return false
   }
-  const currentLast = await contextLastMessage(ctx, state.sessionID)
+  const currentLast = currentLastOverride ?? (await contextLastMessage(ctx, state.sessionID))
   if (summary.baseLastMessageID && currentLast && summary.baseLastMessageID !== currentLast) {
     await clearSummary(ctx, coord, state, "history-changed")
     return false
@@ -547,6 +634,7 @@ function scheduleAt(
 
 function stopForReason(coord: Coordinator, state: SessionState, reason: string, extra?: Record<string, unknown>) {
   clearTimer(state)
+  cancelActiveRequest(state, reason, coord.log)
   state.stopped = true
   state.stopReason = reason
   state.nextDueAt = null
@@ -578,24 +666,78 @@ async function handleFailure(
   const retryDelay = Math.max(1, Math.round(coord.opts.intervalMs * coord.opts.retryRatio))
   const dueAt = Date.now() + retryDelay
   if (state.windowEndsAt != null && dueAt >= state.windowEndsAt) {
-    stopForReason(coord, state, "retry-outside-window", { dueAt: new Date(dueAt).toISOString() })
+    stopForReason(coord, state, "retry-outside-window", { dueAt: formatLocalTime(new Date(dueAt)) })
     return
   }
   coord.log("scheduling retry after failure", {
     sessionID: state.sessionID,
     retryInMs: retryDelay,
-    dueAt: new Date(dueAt).toISOString(),
+    dueAt: formatLocalTime(new Date(dueAt)),
   })
   scheduleAt(coord, ctx, state, dueAt, true)
+}
+
+function beginActiveRequest(state: SessionState, kind: "warming" | "summary", prompt: string): ActiveRequest {
+  const request: ActiveRequest = {
+    id: ++state.requestSeq,
+    kind,
+    controller: new AbortController(),
+    timedOut: false,
+    cancelled: false,
+    done: false,
+    reject: () => {},
+  }
+  state.activeRequest = request
+  if (kind === "warming") {
+    state.inFlightWarming = true
+    state.ownKind = "warming"
+    state.ownPrompt = prompt
+  } else {
+    state.inFlightSummary = true
+    state.ownKind = "summary"
+    state.ownPrompt = prompt
+  }
+  return request
+}
+
+async function generateWithRequest(
+  ctx: any,
+  coord: Coordinator,
+  state: SessionState,
+  request: ActiveRequest,
+  prompt: string,
+) {
+  const label = request.kind === "summary" ? "precompaction summary" : "warming"
+  const timeoutError = new Error(`${label} request timed out after ${coord.opts.requestTimeoutMs}ms`)
+  const abortPromise = new Promise<never>((_, reject) => {
+    request.reject = reject
+  })
+  const timer = setTimeout(() => {
+    if (request.done || request.cancelled) return
+    request.timedOut = true
+    try {
+      request.controller.abort(timeoutError)
+    } catch {}
+    try {
+      request.reject(timeoutError)
+    } catch {}
+  }, coord.opts.requestTimeoutMs)
+  timer.unref?.()
+  try {
+    // v2.7.0 的 ctx.session.generate 支持第二个参数 { signal }，abort 会中断 Effect 与底层请求/重试链。
+    const generatePromise = Promise.resolve(
+      ctx.session.generate({ sessionID: state.sessionID, prompt }, { signal: request.controller.signal }),
+    )
+    return await Promise.race([generatePromise, abortPromise])
+  } finally {
+    clearTimeout(timer)
+  }
 }
 
 async function sendPrecompact(ctx: any, coord: Coordinator, state: SessionState, generation: number) {
   if (isPluginActive(state) || state.deleted) return
   const summaryPrompt = coord.opts.precompactPrompt
-  const sentAt = Date.now()
-  state.inFlightSummary = true
-  state.ownKind = "summary"
-  state.ownPrompt = summaryPrompt
+  const request = beginActiveRequest(state, "summary", summaryPrompt)
   coord.log("sending precompaction summary request", { sessionID: state.sessionID })
   try {
     if (!state.lastPromptTokens) {
@@ -604,7 +746,12 @@ async function sendPrecompact(ctx: any, coord: Coordinator, state: SessionState,
     }
     const baseLastMessageID = await contextLastMessage(ctx, state.sessionID)
     const contextTokens = state.lastPromptTokens ?? 0
-    const result = await ctx.session.generate({ sessionID: state.sessionID, prompt: summaryPrompt })
+    if (request.cancelled || state.deleted || generation !== state.generation) return
+    const result = await generateWithRequest(ctx, coord, state, request, summaryPrompt)
+    request.done = true
+    clearActiveRequest(state, request)
+    if (request.cancelled) return
+    if (request.timedOut) throw new Error(`precompaction summary request timed out after ${coord.opts.requestTimeoutMs}ms`)
     if (state.deleted || generation !== state.generation) return
     const text = typeof result === "string" ? result : result?.text
     if (typeof text !== "string" || !text.trim()) throw new Error("empty summary response")
@@ -624,32 +771,39 @@ async function sendPrecompact(ctx: any, coord: Coordinator, state: SessionState,
       contextTokens,
       summaryChars: state.pendingSummary.text.length,
     })
-    scheduleAt(coord, ctx, state, Math.max(Date.now(), sentAt + coord.opts.intervalMs))
+    scheduleAt(coord, ctx, state, Date.now() + coord.opts.intervalMs)
   } catch (error) {
-    await handleFailure(ctx, coord, state, generation, "precompact", error)
+    request.done = true
+    clearActiveRequest(state, request)
+    if (request.cancelled || state.deleted || generation !== state.generation) return
+    const failure = request.timedOut
+      ? new Error(`precompaction summary request timed out after ${coord.opts.requestTimeoutMs}ms`)
+      : error
+    await handleFailure(ctx, coord, state, generation, "precompact", failure)
   } finally {
-    state.inFlightSummary = false
-    if (state.ownKind === "summary") {
-      state.ownKind = undefined
-      state.ownPrompt = undefined
-    }
+    request.done = true
+    clearActiveRequest(state, request)
   }
 }
 
 async function sendWarming(ctx: any, coord: Coordinator, state: SessionState, generation: number) {
   if (isPluginActive(state) || state.deleted) return
   const prompt = coord.opts.prompt
-  const sentAt = Date.now()
-  state.inFlightWarming = true
-  state.ownKind = "warming"
-  state.ownPrompt = prompt
-  const before = await getTokens(ctx, state.sessionID)
-  coord.log("sending warming request", { sessionID: state.sessionID })
+  const request = beginActiveRequest(state, "warming", prompt)
   try {
-    await ctx.session.generate({ sessionID: state.sessionID, prompt })
+    if (request.cancelled || state.deleted || generation !== state.generation) return
+    const before = await getTokens(ctx, state.sessionID)
+    if (request.cancelled || state.deleted || generation !== state.generation) return
+    coord.log("sending warming request", { sessionID: state.sessionID })
+    await generateWithRequest(ctx, coord, state, request, prompt)
+    request.done = true
+    clearActiveRequest(state, request)
+    if (request.cancelled) return
+    if (request.timedOut) throw new Error(`warming request timed out after ${coord.opts.requestTimeoutMs}ms`)
     if (state.deleted || generation !== state.generation) return
     state.consecutiveFailures = 0
     const after = await getTokens(ctx, state.sessionID)
+    if (state.deleted || generation !== state.generation) return
     let hitRatio: number | undefined
     if (before && after) {
       const delta = subtractTokens(after, before)
@@ -677,15 +831,18 @@ async function sendWarming(ctx: any, coord: Coordinator, state: SessionState, ge
       stopForReason(coord, state, "max-cache-misses", { misses: state.consecutiveMisses })
       return
     }
-    scheduleAt(coord, ctx, state, Math.max(Date.now(), sentAt + coord.opts.intervalMs))
+    scheduleAt(coord, ctx, state, Date.now() + coord.opts.intervalMs)
   } catch (error) {
-    await handleFailure(ctx, coord, state, generation, "warming", error)
+    request.done = true
+    clearActiveRequest(state, request)
+    if (request.cancelled || state.deleted || generation !== state.generation) return
+    const failure = request.timedOut
+      ? new Error(`warming request timed out after ${coord.opts.requestTimeoutMs}ms`)
+      : error
+    await handleFailure(ctx, coord, state, generation, "warming", failure)
   } finally {
-    state.inFlightWarming = false
-    if (state.ownKind === "warming") {
-      state.ownKind = undefined
-      state.ownPrompt = undefined
-    }
+    request.done = true
+    clearActiveRequest(state, request)
   }
 }
 
@@ -723,6 +880,19 @@ async function fireDue(ctx: any, coord: Coordinator, state: SessionState, isRetr
   const now = Date.now()
   if (state.windowEndsAt != null && now >= state.windowEndsAt) {
     stopForReason(coord, state, "window-expired", { hasSummary: !!state.pendingSummary })
+    return
+  }
+  // 定时器被系统休眠或事件循环阻塞推迟超过一个完整间隔时，不追发，重新开始计时。
+  if (state.nextDueAt != null && now - state.nextDueAt > coord.opts.intervalMs) {
+    const lateMs = now - state.nextDueAt
+    coord.log("missed warming slot; rescheduling instead of catching up", {
+      sessionID: state.sessionID,
+      lateMs,
+      intervalMs: coord.opts.intervalMs,
+    })
+    state.deferred = false
+    state.deferredIsRetry = false
+    scheduleAt(coord, ctx, state, now + coord.opts.intervalMs, false)
     return
   }
   if (state.busy) {
@@ -783,12 +953,48 @@ async function handleNormalContext(ctx: any, coord: Coordinator, event: any) {
     }
     return
   }
+  // 子会话和已归档会话在创建状态前直接忽略，不调度计时器也不写持久化记录
+  let info: any
+  try {
+    info = await getSessionInfo(ctx, sessionID)
+  } catch (error) {
+    coord.log("failed to inspect session; skipping normal activity", {
+      sessionID,
+      cause: String(error),
+    })
+    return
+  }
+  if (info?.parentID) {
+    const existing = coord.states.get(sessionID)
+    if (existing) {
+      existing.ctx = ctx
+      cancelActiveRequest(existing, "child-session", coord.log)
+      clearTimer(existing)
+      existing.stopped = true
+      coord.states.delete(sessionID)
+      coord.log("ignored child session and removed state", {
+        sessionID,
+        reason: "child-session",
+      })
+    }
+    return
+  }
+  if (info?.time?.archived) {
+    const existing = coord.states.get(sessionID)
+    if (existing) {
+      existing.ctx = ctx
+      existing.generation++
+      stopForReason(coord, existing, "archived")
+    }
+    return
+  }
   const state = getState(coord, sessionID)
   state.ctx = ctx
   await loadPersisted(ctx, coord, state)
   const now = Date.now()
   if (state.lastNormalAt && now - state.lastNormalAt < 100 && state.nextDueAt != null) return
   state.generation++
+  cancelActiveRequest(state, "normal-activity", coord.log)
   clearTimer(state)
   state.lastNormalAt = now
   state.windowEndsAt = now + coord.opts.durationMs
@@ -813,7 +1019,7 @@ async function handleNormalContext(ctx: any, coord: Coordinator, event: any) {
     sessionID,
     model: key,
     intervalMs: coord.opts.intervalMs,
-    windowEndsAt: new Date(state.windowEndsAt).toISOString(),
+    windowEndsAt: formatLocalTime(new Date(state.windowEndsAt)),
   })
 }
 
@@ -899,13 +1105,12 @@ async function handleCompactionHook(ctx: any, coord: Coordinator, event: any) {
   const forced =
     !!state.forceCompactRequestedAt && Date.now() - state.forceCompactRequestedAt < 120_000
   const messages = Array.isArray(event?.messages) ? event.messages : []
-  const lastRole = messages.length > 0 ? messages[messages.length - 1]?.role : undefined
   const hookLastID = lastRequestMessageID(messages)
   const activeLastID = await contextLastMessage(ctx, sessionID)
-  // 正式压缩传入完整当前上下文，最后一条消息与 session.context 的最后一条一致；
+  // 正式压缩传入完整当前上下文，最后一条真实对话消息与过滤后的 session.context 末尾一致；
   // 内置 background precompute 传入的是 anchor 之前的切片，最后一条消息 ID 早于当前上下文末尾。
   const matchesActiveTail = !!hookLastID && !!activeLastID && hookLastID === activeLastID
-  let formal = state.formalCompactionActive || forced || lastRole === "assistant" || matchesActiveTail
+  let formal = state.formalCompactionActive || forced || matchesActiveTail
   if (!formal) {
     await sleep(300)
     formal =
@@ -936,6 +1141,7 @@ async function handleCompactionHook(ctx: any, coord: Coordinator, event: any) {
     state,
     key || modelKeyOf(info?.model),
     info?.agent,
+    hookLastID,
   )
   if (!valid) return
   try {
@@ -970,6 +1176,13 @@ async function handleEvent(ctx: any, coord: Coordinator, event: any) {
   if (!sessionID) return
   const state = coord.states.get(sessionID)
   if (type === "session.created") return
+  if (type === "session.archived") {
+    if (!state) return
+    state.ctx = ctx
+    state.generation++
+    stopForReason(coord, state, "archived")
+    return
+  }
   if (type === "session.execution.started") {
     if (!state) return
     state.ctx = ctx
@@ -1033,6 +1246,7 @@ async function handleEvent(ctx: any, coord: Coordinator, event: any) {
     const s = state ?? coord.states.get(sessionID)
     if (s) {
       s.deleted = true
+      cancelActiveRequest(s, "session-deleted", coord.log)
       clearTimer(s)
       coord.states.delete(sessionID)
     }
@@ -1044,6 +1258,8 @@ async function handleEvent(ctx: any, coord: Coordinator, event: any) {
     return
   }
   if (INVALIDATION_EVENTS.has(type) && state) {
+    // 初始指令基线只是同步标识，不代表会话历史变化，不能因此清掉预压缩摘要。
+    if (type === "session.instructions.updated" && event?.metadata?.instructions?.initial === true) return
     state.ctx = ctx
     await clearSummary(ctx, coord, state, type)
   }
@@ -1097,6 +1313,7 @@ export default Plugin.define({
       models: parsed.models,
       intervalMs: parsed.intervalMs,
       durationMs: parsed.durationMs,
+      requestTimeoutMs: parsed.requestTimeoutMs,
       blockBuiltinWarming: parsed.blockBuiltinWarming,
       blockBuiltinBackgroundCompaction: parsed.blockBuiltinBackgroundCompaction,
     })
@@ -1105,7 +1322,10 @@ export default Plugin.define({
         abort.abort()
         coord.refs = Math.max(0, coord.refs - 1)
         if (coord.refs === 0) {
-          for (const state of coord.states.values()) clearTimer(state)
+          for (const state of coord.states.values()) {
+            cancelActiveRequest(state, "plugin-disabled", coord.log)
+            clearTimer(state)
+          }
           coord.states.clear()
           delete globalState[COORDINATOR_SYMBOL]
         }
@@ -1165,7 +1385,10 @@ export default Plugin.define({
       coord.refs = Math.max(0, coord.refs - 1)
       log("plugin cleanup", { refs: coord.refs })
       if (coord.refs === 0) {
-        for (const state of coord.states.values()) clearTimer(state)
+        for (const state of coord.states.values()) {
+          cancelActiveRequest(state, "plugin-cleanup", coord.log)
+          clearTimer(state)
+        }
         coord.states.clear()
         delete globalState[COORDINATOR_SYMBOL]
       }

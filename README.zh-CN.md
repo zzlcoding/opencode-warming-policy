@@ -74,13 +74,14 @@ OpenCode 内置的 warming 能解决“空闲时缓存过期”的基本问题�
 
 - 按 `interval` 定时向最近活跃的目标模型顶层会话发送 keep-alive warming；正常模型请求会重置计时。
 - 失败后间隔 `interval * retryRatio` 重试；连续失败达到 `maxFailures` 后停止当前空闲阶段的 warming。
+- 通过 `session.generate` 支持的 `AbortSignal`，在超过 `requestTimeout` 后真正中止 warming / 预压缩请求，避免网络恢复后旧请求或重试链继续发送；正常活动、压缩开始、归档、删除、插件卸载也会中止在途请求且不计失败；下一次 warming 从请求完成时刻重新计时，不立即补发。
 - 通过 warming 前后 `session.tokens` 差值计算 `cache.read / (input + cache.read + cache.write)`；连续未命中达到 `maxMisses` 后停止当前空闲阶段的 warming。
 - 上下文 token 达到 `precompactThresholdTokens` 且没有有效预压缩摘要时，从第 `precompactStartCycle` 个周期（默认第 2 个周期）开始，先用 `session.generate` 生成结构化摘要并持久化，本轮不发普通 warming，下一周期恢复正常 warming；第 1 个周期只发普通 warming；失败重试不增加周期计数。
 - 手动或自动正式压缩真正开始时停止当前空闲阶段的 warming；正式压缩可通过 `compaction` hook 复用有效的预压缩摘要，跳过模型调用。
 - 超过 `duration` 后恢复对话时，如果存在有效预压缩摘要，会在 `prompt` hook 中请求正式压缩，先压缩再处理用户消息。
 - 预压缩摘要、`lastNormalAt` 和 `windowEndsAt` 通过 `ctx.storage` 持久化；warming 定时器不跨重启恢复，下次正常请求重新开始计时。
 - 运行时拦截目标模型的内置 warming keep-alive generate 请求和内置 background compaction 摘要请求，即使配置误开内置功能也不会重复发送。
-- 只处理顶层会话和 `models` 匹配的模型；子会话、归档会话、删除会话不处理。
+- 只处理顶层会话和 `models` 匹配的模型；子会话在创建状态前即被忽略（不设计时器、不持久化、不发请求）；收到 `session.archived` 时立即停止当前 warming，取消归档不会自动恢复，等下一次正常消息重新开始计时；删除会话会清理状态。
 
 ## 兼容性
 
@@ -109,6 +110,7 @@ git clone <your-repo-url> ~/.config/opencode/warming-policy
         "models": ["your-provider/your-model"],
         "interval": "20 minutes",
         "duration": "2 hours",
+        "requestTimeout": "2 minutes",
         "prompt": "Do not perform any work. Use no tools. Reply with exactly: OK",
         "retryRatio": 0.5,
         "maxFailures": 2,
@@ -161,6 +163,7 @@ git clone <your-repo-url> ~/.config/opencode/warming-policy
 | `models` | `[]` | 需要处理的 `provider/model` 匹配模式列表，支持 `*`；必须配置，否则不处理任何模型 |
 | `interval` | `"20 minutes"` | warming 间隔，支持 `ms/s/m/h/d` 单位及完整单词 |
 | `duration` | `"2 hours"` | warming 窗口，必须大于 `interval` |
+| `requestTimeout` | `"2 minutes"` | warming / 预压缩请求超时时间；超时会真正中止请求并计为一次失败 |
 | `prompt` | 内置 keep-alive 提示词 | 普通 warming 的 transient prompt |
 | `retryRatio` | `0.5` | 失败重试延迟 = `interval * retryRatio` |
 | `maxFailures` | `2` | 连续失败阈值 |
@@ -181,7 +184,7 @@ git clone <your-repo-url> ~/.config/opencode/warming-policy
 
 ## 日志
 
-日志写入 `logFile`，包含 warming 发送/成功/失败、缓存命中率、预压缩、正式压缩注入、停止原因以及被拦截的内置请求。
+日志写入 `logFile`，包含 warming 发送/成功/失败、缓存命中率、预压缩、正式压缩注入、停止原因以及被拦截的内置请求。时间戳使用带时区偏移的本地时间（例如 `2026-12-31T13:32:51.000+08:00`）。
 
 ## 测试
 
@@ -213,9 +216,16 @@ node --experimental-strip-types ~/.config/opencode/warming-policy/tests/warming-
 - 预压缩失败重试不推进周期计数
 - `precompactMaxOutputTokens = 0` 不覆盖 host 输出上限
 - 预压缩摘要持久化
-- 手动压缩复用预压缩摘要并停止当前 warming
+- 手动压缩在原始历史末尾存在 running compaction 消息时仍复用预压缩摘要，并停止当前 warming
 - 超过 `duration` 后恢复对话触发正式压缩
+- 请求超时会 abort 传给 `session.generate` 的 signal，连续超时后停止
+- 正常活动、压缩开始与归档取消在途请求且不计失败
+- 慢请求完成后从完成时刻重新调度，不立即追发 warming
+- 事件循环卡顿导致定时器过期时重新调度，不立即发送
+- 指令初始化基线不会清除摘要，后续真实更新会清除
 - 内置 warming / background compaction 拦截与确定性判断
+- 子会话不创建状态、计时器或持久化记录
+- 归档事件停止当前 warming，后续正常活动恢复
 
 测试日志会写到系统临时目录下的 `warming-policy-test.log`，每次运行前会删除旧日志。
 

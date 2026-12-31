@@ -1,5 +1,5 @@
 import plugin from "../index.ts"
-import { rmSync } from "node:fs"
+import { readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
@@ -12,16 +12,16 @@ function assert(cond, msg) {
   console.log("  ok -", msg)
 }
 
-function makeEnv(opts = {}) {
+function makeEnv(opts = {}, envOpts = {}) {
   const hooks = {}
   const storage = new Map()
   const info = {
-    id: "ses_test",
+    id: envOpts.sessionID ?? "ses_test",
     model: { providerID: "opencode-go", id: "deepseek-v4.1-flash", variant: "default" },
     agent: "build",
     tokens: { input: 100, output: 10, reasoning: 0, cache: { read: 0, write: 0 } },
     time: { created: 1, updated: 1 },
-    parentID: undefined,
+    parentID: envOpts.parentID,
   }
   const messages = [
     { id: "msg_u1", type: "user", text: "hello" },
@@ -57,9 +57,13 @@ function makeEnv(opts = {}) {
     info,
     messages,
     generateCalls: [],
+    generateSignals: [],
+    abortedCount: 0,
     compactCalls: [],
     generateResult: "OK",
     failGenerate: 0,
+    hangGenerate: false,
+    generateDelayMs: 0,
     hitMode: "hit",
     maxTokensSeen: [],
     eventPush: pushEvent,
@@ -73,6 +77,7 @@ function makeEnv(opts = {}) {
       models: ["opencode-go/deepseek-v4.1-flash"],
       interval: "120ms",
       duration: "1200ms",
+      requestTimeout: "2000ms",
       precompactEnabled: false,
       blockBuiltinWarming: true,
       blockBuiltinBackgroundCompaction: true,
@@ -90,7 +95,7 @@ function makeEnv(opts = {}) {
         return { ...info, tokens: JSON.parse(JSON.stringify(info.tokens)) }
       },
       context: async () => JSON.parse(JSON.stringify(messages)),
-      generate: async ({ sessionID, prompt }) => {
+      generate: async ({ sessionID, prompt }, requestOptions = {}) => {
         const event = {
           sessionID,
           agent: info.agent,
@@ -103,6 +108,21 @@ function makeEnv(opts = {}) {
         for (const cb of hooks.generate ?? []) await cb(event)
         state.maxTokensSeen.push(event.options.maxTokens)
         state.generateCalls.push(prompt)
+        const signal = requestOptions?.signal
+        state.generateSignals.push(signal)
+        if (state.hangGenerate) {
+          if (!signal) throw new Error("generate called without AbortSignal")
+          await new Promise((_, reject) => {
+            const abort = () => {
+              state.abortedCount++
+              reject(signal.reason instanceof Error ? signal.reason : new Error("aborted"))
+            }
+            if (signal.aborted) return abort()
+            signal.addEventListener("abort", abort, { once: true })
+          })
+          return { text: "OK" }
+        }
+        if (state.generateDelayMs > 0) await sleep(state.generateDelayMs)
         if (state.failGenerate > 0) {
           state.failGenerate--
           throw new Error("simulated network failure")
@@ -198,8 +218,8 @@ function makeEnv(opts = {}) {
   return { ctx, state, context, prompt, generateHook, compactionHook, startEvent }
 }
 
-async function setup(opts) {
-  const env = makeEnv(opts)
+async function setup(opts, envOpts) {
+  const env = makeEnv(opts, envOpts)
   const cleanup = await plugin.setup(env.ctx)
   await sleep(30)
   return { ...env, cleanup }
@@ -215,6 +235,15 @@ try {
     await sleep(160)
     assert(env.state.generateCalls.length === 1, "one warming request sent after interval")
     assert(env.state.generateCalls[0].includes("Do not perform any work"), "warming prompt correct")
+    const logLine = readFileSync(TEST_LOG, "utf8").split("\n")[0]
+    const offsetMinutes = -new Date().getTimezoneOffset()
+    const sign = offsetMinutes >= 0 ? "+" : "-"
+    const absOffset = Math.abs(offsetMinutes)
+    const expectedOffset = `${sign}${String(Math.floor(absOffset / 60)).padStart(2, "0")}:${String(absOffset % 60).padStart(2, "0")}`
+    assert(
+      new RegExp(`T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}${expectedOffset.replace("+", "\\+")} `).test(logLine),
+      "log timestamp uses local timezone with offset",
+    )
     let blocked = false
     try {
       await env.generateHook("This is a keep-alive request. Do not perform any work or use tools. Reply with exactly: OK")
@@ -298,9 +327,24 @@ try {
     await sleep(270)
     const rec = env.state.storage.get("warming-policy/session/ses_test")
     assert(rec?.summary?.text, "summary exists before manual compaction")
+    // v2.7.0 在 session.compaction.started 时向原始历史追加 running compaction 消息
+    env.state.messages.push({
+      id: "msg_compaction_running",
+      type: "compaction",
+      status: "running",
+      reason: "manual",
+      summary: "",
+      time: { created: Date.now() },
+    })
     await env.startEvent({ type: "session.compaction.started", data: { sessionID: "ses_test", reason: "manual" } })
-    const hookEvent = await env.compactionHook()
-    assert(hookEvent.result?.summary?.includes("## Objective"), "manual compaction reused summary")
+    const hookEvent = await env.compactionHook([
+      { id: "msg_u1", role: "user", content: [{ type: "text", text: "hello" }] },
+      { id: "msg_a1", role: "assistant", content: [{ type: "text", text: "hi" }] },
+    ])
+    assert(
+      hookEvent.result?.summary?.includes("## Objective"),
+      "manual compaction reused summary even with running compaction message",
+    )
     await env.startEvent({ type: "session.compaction.ended", data: { sessionID: "ses_test", reason: "manual" } })
     const countAfterEnd = env.state.generateCalls.length
     await sleep(200)
@@ -441,6 +485,162 @@ try {
     await sleep(150)
     assert(env.state.generateCalls.length >= 3, "next real cycle sent")
     assert(env.state.generateCalls[2].startsWith("You MUST summarize"), "second real cycle precompacts")
+    await env.cleanup()
+  }
+
+  console.log("Test 13: child session is ignored without creating state or timer")
+  {
+    const env = await setup({}, { sessionID: "ses_child_ignore", parentID: "ses_parent" })
+    env.state.generateCalls.length = 0
+    await env.context()
+    await sleep(200)
+    assert(env.state.generateCalls.length === 0, "child session sends no warming request")
+    assert(
+      !env.state.storage.has("warming-policy/session/ses_child_ignore"),
+      "child session does not persist state",
+    )
+    const logText = readFileSync(TEST_LOG, "utf8")
+    assert(!logText.includes("ses_child_ignore"), "child session creates no state, timer, or log entry")
+    await env.cleanup()
+  }
+
+  console.log("Test 14: archived event stops current warming; next normal activity resumes")
+  {
+    const env = await setup({ interval: "100ms", duration: "2000ms" })
+    await env.context()
+    await env.startEvent({ type: "session.archived", data: { sessionID: "ses_test" } })
+    await sleep(180)
+    assert(env.state.generateCalls.length === 0, "archived session stops before warming is sent")
+    const logText = readFileSync(TEST_LOG, "utf8")
+    assert(logText.includes("stopped warming for current idle window") && logText.includes("archived"), "archive stop reason logged")
+    await env.context()
+    await sleep(140)
+    assert(env.state.generateCalls.length >= 1, "normal activity after archive resumes warming")
+    await env.cleanup()
+  }
+
+  console.log("Test 15: request timeout aborts generate and stops after two failures")
+  {
+    const env = await setup({
+      interval: "200ms",
+      duration: "3000ms",
+      requestTimeout: "100ms",
+      retryRatio: 0.5,
+      maxFailures: 2,
+    })
+    env.state.hangGenerate = true
+    env.state.generateCalls.length = 0
+    await env.context()
+    await sleep(340)
+    assert(env.state.generateCalls.length === 1, "first attempt sent and timed out")
+    assert(env.state.abortedCount === 1, "first generate signal aborted on timeout")
+    assert(env.state.generateSignals[0]?.aborted === true, "timeout aborts the AbortSignal passed to generate")
+    await sleep(170)
+    assert(env.state.generateCalls.length === 2, "retry sent after half interval")
+    assert(env.state.abortedCount === 2, "second generate signal aborted on timeout")
+    assert(env.state.generateSignals[1]?.aborted === true, "second timeout aborts its own signal")
+    await sleep(300)
+    assert(env.state.generateCalls.length === 2, "stopped after two consecutive aborted attempts")
+    assert(env.state.abortedCount === 2, "no further underlying send after stop")
+    await env.cleanup()
+  }
+
+  console.log("Test 16: normal activity and archive cancel in-flight request without counting failure")
+  {
+    const env = await setup({
+      interval: "150ms",
+      duration: "3000ms",
+      requestTimeout: "2000ms",
+      retryRatio: 0.5,
+      maxFailures: 2,
+    })
+    env.state.hangGenerate = true
+    await env.context()
+    await sleep(180)
+    assert(env.state.generateCalls.length === 1, "first warming request in flight")
+    const logBeforeReset = readFileSync(TEST_LOG, "utf8").length
+    await env.context()
+    await sleep(20)
+    assert(env.state.abortedCount === 1, "normal activity aborts in-flight warming")
+    assert(env.state.generateSignals[0]?.aborted === true, "in-flight generate signal aborted on reset")
+    await sleep(160)
+    assert(env.state.generateCalls.length === 2, "only newly scheduled warming sent, no failure retry")
+    await env.startEvent({ type: "session.archived", data: { sessionID: "ses_test" } })
+    await sleep(20)
+    assert(env.state.abortedCount === 2, "archive aborts in-flight warming")
+    assert(env.state.generateSignals[1]?.aborted === true, "in-flight generate signal aborted on archive")
+    const logAfter = readFileSync(TEST_LOG, "utf8").slice(logBeforeReset)
+    assert(!logAfter.includes("warming request failed"), "cancellation is not counted as request failure")
+    await env.cleanup()
+  }
+
+  console.log("Test 17: slow request completion reschedules instead of catching up immediately")
+  {
+    const env = await setup({ interval: "120ms", duration: "3000ms", requestTimeout: "1000ms" })
+    env.state.generateDelayMs = 200
+    await env.context()
+    await sleep(150)
+    assert(env.state.generateCalls.length === 1, "first warming request started")
+    await sleep(220)
+    assert(env.state.generateCalls.length === 1, "no immediate catch-up warming after slow completion")
+    await sleep(150)
+    assert(env.state.generateCalls.length === 2, "next warming scheduled from completion time")
+    await env.cleanup()
+  }
+
+  console.log("Test 18: initial instructions baseline keeps summary; later update clears it")
+  {
+    const env = await setup({
+      interval: "120ms",
+      duration: "1500ms",
+      precompactEnabled: true,
+      precompactThresholdTokens: 5000,
+    })
+    await env.context()
+    await sleep(270)
+    const key = "warming-policy/session/ses_test"
+    assert(env.state.storage.get(key)?.summary?.text, "summary exists before instructions event")
+    await env.startEvent({
+      type: "session.instructions.updated",
+      data: { sessionID: "ses_test", delta: {} },
+      metadata: { instructions: { initial: true } },
+    })
+    assert(env.state.storage.get(key)?.summary?.text, "initial instructions baseline keeps summary")
+    await env.startEvent({
+      type: "session.instructions.updated",
+      data: { sessionID: "ses_test", delta: { foo: "bar" }, text: "update" },
+    })
+    assert(env.state.storage.get(key)?.summary === null, "real instructions update clears summary")
+    await env.cleanup()
+  }
+
+  console.log("Test 19: compaction start aborts in-flight warming")
+  {
+    const env = await setup({ interval: "150ms", duration: "3000ms", requestTimeout: "2000ms" })
+    env.state.hangGenerate = true
+    await env.context()
+    await sleep(180)
+    assert(env.state.generateCalls.length === 1, "warming request in flight before compaction")
+    await env.startEvent({ type: "session.compaction.started", data: { sessionID: "ses_test", reason: "manual" } })
+    await sleep(20)
+    assert(env.state.abortedCount === 1, "compaction start aborts in-flight warming")
+    assert(env.state.generateSignals[0]?.aborted === true, "in-flight generate signal aborted on compaction")
+    assert(env.state.generateCalls.length === 1, "no retry after compaction cancel")
+    await env.cleanup()
+  }
+
+  console.log("Test 20: stale timer after event-loop stall reschedules instead of sending immediately")
+  {
+    const env = await setup({ interval: "100ms", duration: "3000ms" })
+    await env.context()
+    const blockUntil = Date.now() + 250
+    while (Date.now() < blockUntil) {}
+    await sleep(30)
+    assert(env.state.generateCalls.length === 0, "late timer does not send immediately")
+    const logText = readFileSync(TEST_LOG, "utf8")
+    assert(logText.includes("missed warming slot"), "late timer reschedule logged")
+    await sleep(150)
+    assert(env.state.generateCalls.length >= 1, "warming sent after rescheduled interval")
     await env.cleanup()
   }
 
