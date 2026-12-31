@@ -188,10 +188,16 @@ Logs are written to `logFile` and include warming send/success/failure events, c
 
 ## Testing
 
-The test file is located at:
+The tests are split into a shared mock harness and grouped case modules:
 
 ```text
-tests/warming-policy.test.mjs
+tests/warming-policy.test.mjs          # runner
+tests/helpers/harness.mjs              # mock OpenCode context and assertions
+tests/cases/basic-warming.test.mjs
+tests/cases/retry-cache.test.mjs
+tests/cases/precompact-compaction.test.mjs
+tests/cases/session-lifecycle.test.mjs
+tests/cases/request-cancellation.test.mjs
 ```
 
 Run it from the plugin directory with Node.js (requires TypeScript stripping support; Node 24 is used here):

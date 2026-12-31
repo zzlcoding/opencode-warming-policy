@@ -188,10 +188,16 @@ git clone <your-repo-url> ~/.config/opencode/warming-policy
 
 ## 测试
 
-测试文件位于：
+测试按共享 mock 脚手架 + 分组用例模块拆分：
 
 ```text
-tests/warming-policy.test.mjs
+tests/warming-policy.test.mjs          # 测试入口
+tests/helpers/harness.mjs              # mock OpenCode context 与断言
+tests/cases/basic-warming.test.mjs
+tests/cases/retry-cache.test.mjs
+tests/cases/precompact-compaction.test.mjs
+tests/cases/session-lifecycle.test.mjs
+tests/cases/request-cancellation.test.mjs
 ```
 
 使用 Node.js（需要支持 TypeScript 剥离，当前环境 Node 24 可用）从插件目录运行：
